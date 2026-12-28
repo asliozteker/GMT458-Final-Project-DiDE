@@ -1,5 +1,89 @@
 services:
+  db:
+    image: postgis/postgis:16-3.4
+    container_name: dide-postgis
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - max_connections=200
+    environment:
+      POSTGRES_USER: ${PGUSER:-postgres}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-dide_dev_password}
+      POSTGRES_DB: ${PGDATABASE:-dide_db}
+    ports:
+      - "${PGPORT_HOST:-5433}:5432"
+    volumes:
+      - dide_pgdata:/var/lib/postgresql/data
+      - ./docker/01_extensions.sql:/docker-entrypoint-initdb.d/01_extensions.sql:ro
+      - ./docs/initial_setup/1_database_tables.sql:/docker-entrypoint-initdb.d/02_schema.sql:ro
+      - ./docs/initial_setup/2_example_experts.sql:/docker-entrypoint-initdb.d/03_example_experts.sql:ro
+      - ./docker/03_seed.sql:/docker-entrypoint-initdb.d/04_seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${PGUSER:-postgres} -d ${PGDATABASE:-dide_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: dide-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      NODE_ENV: ${NODE_ENV:-production}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: ${PGUSER:-postgres}
+      PGPASSWORD: ${PGPASSWORD:-dide_dev_password}
+      PGDATABASE: ${PGDATABASE:-dide_db}
+      PGPOOL_MAX: ${PGPOOL_MAX:-50}
+      JWT_SECRET: ${JWT_SECRET:-dide-docker-demo-jwt-secret-change-in-prod-2026}
+      EMAIL_ENCRYPTION_KEY: ${EMAIL_ENCRYPTION_KEY:-DiDeDockerKey2026SecureAlpha9876543210XyZ}
+      SITE_TITLE: ${SITE_TITLE:-DiDe - Digital Detectives of Environment}
+      SITE_LOGO_URL: ${SITE_LOGO_URL:-/DiDe-Logo.png}
+      DEFAULT_LANG: ${DEFAULT_LANG:-EN}
+      MAP_INITIAL_LAT: ${MAP_INITIAL_LAT:-45.4642}
+      MAP_INITIAL_LNG: ${MAP_INITIAL_LNG:-9.1900}
+      MAP_INITIAL_ZOOM: ${MAP_INITIAL_ZOOM:-12}
+      CASE_STUDY: ${CASE_STUDY:-Milano}
+      restrictGNSS: ${restrictGNSS:-false}
+      OPEN_DATA: ${OPEN_DATA:-true}
+      EVENT_TYPE_VALIDITY_UNITS: ${EVENT_TYPE_VALIDITY_UNITS:-days;months;seconds}
+      BUFFER_RADIUS: ${BUFFER_RADIUS:-50}
+      AGGREGATION_LAYER: ${AGGREGATION_LAYER:-}
+      Display_Attribute: ${Display_Attribute:-}
+      VERIFY_EMAIL_TEXT: ${VERIFY_EMAIL_TEXT:-terms_conditions.html}
+      LICENSE_CITIZEN: ${LICENSE_CITIZEN:-citizen_license.txt}
+      LICENSE_EXPERT: ${LICENSE_EXPERT:-expert_license.txt}
+      LICENSE_SUPERVISOR: ${LICENSE_SUPERVISOR:-supervisor_license.txt}
+      OSRM_AUTOSTART: "false"
+      EVENTS_CACHE_TTL_MS: ${EVENTS_CACHE_TTL_MS:-30000}
+      TILE_CACHE_TTL_MS: ${TILE_CACHE_TTL_MS:-300000}
+      AUTH_RATE_LIMIT_MAX: ${AUTH_RATE_LIMIT_MAX:-30}
+    volumes:
+      - dide_uploads:/app/public/uploads
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
   osrm-prepare:
+    profiles: ["routing"]
     image: ghcr.io/project-osrm/osrm-backend:latest
     container_name: dide-osrm-prepare
 
@@ -8,7 +92,7 @@ services:
       # Kaynak: case_study/<CASE_STUDY>/existing_data  (salt okunur)
       #   map.osm.pbf (ya da map.osm)       → yol verisi
       #   .routing_boundary.geojson          → sınır (uygulama dide_boundary'den yazar)
-      - ./case_study/${CASE_STUDY:?CASE_STUDY is not set in .env. Routing needs case_study/<CASE_STUDY>/existing_data/map.osm}/existing_data:/input:ro
+      - ./case_study/${CASE_STUDY:-Milano}/existing_data:/input:ro
       # Hedef: işlenmiş rotalama verisi
       - ./osrm-data:/data
     entrypoint: ["/bin/bash", "-c"]
@@ -107,6 +191,7 @@ services:
         done
 
   osrm-car:
+    profiles: ["routing"]
     image: ghcr.io/project-osrm/osrm-backend:latest
     container_name: dide-osrm-car
     restart: unless-stopped
@@ -144,6 +229,7 @@ services:
       - "127.0.0.1:5001:5000"
 
   osrm-bike:
+    profiles: ["routing"]
     image: ghcr.io/project-osrm/osrm-backend:latest
     container_name: dide-osrm-bike
     restart: unless-stopped
@@ -181,6 +267,7 @@ services:
       - "127.0.0.1:5002:5000"
 
   osrm-foot:
+    profiles: ["routing"]
     image: ghcr.io/project-osrm/osrm-backend:latest
     container_name: dide-osrm-foot
     restart: unless-stopped
@@ -216,3 +303,7 @@ services:
         done
     ports:
       - "127.0.0.1:5003:5000"
+
+volumes:
+  dide_pgdata:
+  dide_uploads:

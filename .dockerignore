@@ -1,0 +1,14 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+.dide_cache
+osrm-data
+Artillery-Analysis/outputs
+Artillery-Analysis/img/outputs
+performance/results
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
