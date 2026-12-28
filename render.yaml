@@ -1,0 +1,69 @@
+# Render Blueprint for DiDE (Digital Detectives of Environment)
+# Provisions a managed PostgreSQL database (PostGIS enabled on startup) and a
+# Dockerized HTTPS/SSL web service with automatic Let's Encrypt TLS.
+
+databases:
+  - name: dide-postgis-db
+    plan: free
+    databaseName: dide_db
+    user: dide_user
+
+services:
+  - type: web
+    name: dide-web-gis-2220674060
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3000"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: dide-postgis-db
+          property: connectionString
+      - key: PGSSL
+        value: "true"
+      - key: PGPOOL_MAX
+        value: "20"
+      - key: CORS_ORIGIN
+        value: https://dide-web-gis-2220674060.onrender.com
+      - key: JWT_SECRET
+        generateValue: true
+      - key: EMAIL_ENCRYPTION_KEY
+        sync: false # Set securely in Render Dashboard (32-128 chars; A-Z a-z 0-9 - _ . ~ ! @ % ^ * + =)
+      - key: SITE_TITLE
+        value: DiDe - Digital Detectives of Environment
+      - key: SITE_LOGO_URL
+        value: /DiDe-Logo.png
+      - key: DEFAULT_LANG
+        value: EN
+      - key: MAP_INITIAL_LAT
+        value: "45.4642"
+      - key: MAP_INITIAL_LNG
+        value: "9.1900"
+      - key: MAP_INITIAL_ZOOM
+        value: "12"
+      - key: CASE_STUDY
+        value: Milano
+      - key: restrictGNSS
+        value: "false"
+      - key: OPEN_DATA
+        value: "true"
+      - key: EVENT_TYPE_VALIDITY_UNITS
+        value: days;months;seconds
+      - key: BUFFER_RADIUS
+        value: "50"
+      - key: VERIFY_EMAIL_TEXT
+        value: terms_conditions.html
+      - key: LICENSE_CITIZEN
+        value: citizen_license.txt
+      - key: LICENSE_EXPERT
+        value: expert_license.txt
+      - key: LICENSE_SUPERVISOR
+        value: supervisor_license.txt
+      - key: OSRM_AUTOSTART
+        value: "false"

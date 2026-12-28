@@ -3286,6 +3286,27 @@ async function ensureDbSqlHelpers() {
   await run('create extension postgis',  `CREATE EXTENSION IF NOT EXISTS postgis`);
   await run('create schema app_api',     `CREATE SCHEMA IF NOT EXISTS app_api`);
 
+  // Idempotent cloud/CI bootstrap: if core tables do not exist yet on a fresh
+  // PostgreSQL/PostGIS database (e.g., Render/Neon/CI), apply 1_database_tables.sql automatically.
+  try {
+    const tblCheck = await pool.query(`SELECT to_regclass('public.event') AS reg`);
+    if (!tblCheck.rows[0] || !tblCheck.rows[0].reg) {
+      const initSqlPath = path.join(__dirname, 'docs', 'initial_setup', '1_database_tables.sql');
+      if (fs.existsSync(initSqlPath)) {
+        const initSql = fs.readFileSync(initSqlPath, 'utf8');
+        await pool.query(initSql);
+        console.log('[DB] Bootstrapped core schema from docs/initial_setup/1_database_tables.sql.');
+      }
+      await pool.query(`
+        INSERT INTO public.event_type (event_type_name, event_type_name_translations, active, "public_", is_point, created_by_name, created_by_role_name)
+        SELECT 'Environmental Issue', 'Environmental Issue', true, true, true, 'system', 'supervisor'
+        WHERE NOT EXISTS (SELECT 1 FROM public.event_type WHERE LOWER(event_type_name) = 'environmental issue');
+      `);
+    }
+  } catch (bootErr) {
+    console.warn('[DB][WARN] Auto-bootstrap skipped:', bootErr.message);
+  }
+
   await run('users_username_idx', `CREATE INDEX IF NOT EXISTS users_username_idx ON public.users (lower(btrim(username)))`);
   await run('users_email_idx',    `CREATE INDEX IF NOT EXISTS users_email_idx    ON public.users (lower(btrim(email)))`);
   // Şifreli e-posta birebir (=) karşılaştırıldığı için düz indeks

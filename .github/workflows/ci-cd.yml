@@ -1,0 +1,173 @@
+name: DiDE CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "2220674060-*"
+  pull_request:
+    branches:
+      - main
+      - master
+
+jobs:
+  ci-test-and-postgis-integration:
+    name: Unit Tests & PostGIS MVT Integration
+    runs-on: ubuntu-latest
+
+    services:
+      postgis:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: dide_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d dide_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install production dependencies
+        run: npm ci --omit=dev
+
+      - name: JavaScript syntax verification
+        run: |
+          node --check index.js
+          node --check src/security/hardening.js
+          node --check src/perf/asyncGzip.js
+          node --check src/perf/responseCache.js
+          node --check src/perf/spatialIndexes.js
+          node --check src/tiles/tileCache.js
+          node --check src/tiles/mvtService.js
+          node --check public/app.js
+
+      - name: Run automated unit and HTTP module tests
+        run: npm test
+
+      - name: Run live PostGIS + ST_AsMVT integration smoke test
+        env:
+          PORT: "3000"
+          NODE_ENV: test
+          CORS_ORIGIN: http://localhost:3000
+          PGHOST: 127.0.0.1
+          PGPORT: "5432"
+          PGUSER: postgres
+          PGPASSWORD: ci_test_password
+          PGDATABASE: dide_ci
+          JWT_SECRET: ci-integration-test-secret-key-2026-strong
+          EMAIL_ENCRYPTION_KEY: DiDeCiIntegrationKey2026Alpha9876543210XyZ
+          CASE_STUDY: Milano
+          restrictGNSS: "false"
+          OPEN_DATA: "true"
+          EVENT_TYPE_VALIDITY_UNITS: days;months;seconds
+          OSRM_AUTOSTART: "false"
+        run: |
+          node index.js > /tmp/dide_ci.log 2>&1 &
+          APP_PID=$!
+          trap 'kill $APP_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/health | grep -q "OK"; then
+              echo "DiDE health check passed on attempt $i"
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:3000/health | grep -q "OK"
+          curl -fsS http://127.0.0.1:3000/api/tiles/layers | grep -q '"id":"events"'
+          curl -fsS http://127.0.0.1:3000/api/health/metrics | grep -q '"ok":true'
+
+          # Verify MISS -> HIT cache headers on /api/events_all
+          HDR1=$(curl -fsS -D - -o /dev/null http://127.0.0.1:3000/api/events_all)
+          echo "$HDR1" | grep -iq "X-DiDe-Cache: MISS"
+          HDR2=$(curl -fsS -D - -o /dev/null http://127.0.0.1:3000/api/events_all)
+          echo "$HDR2" | grep -iq "X-DiDe-Cache: HIT"
+
+          # Verify BBOX validation rejects invalid bounds with 400
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/api/events_all?bbox=200,0,10,10")
+          test "$CODE" = "400"
+
+          # Verify MVT endpoint returns valid HTTP 204/200 and rejects SQL injection with 400
+          MVT_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/api/public/tiles/events/12/2152/1465.mvt")
+          test "$MVT_CODE" = "200" -o "$MVT_CODE" = "204"
+          SQLI_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3000/api/public/tiles/event;DROP/12/2152/1465.mvt")
+          test "$SQLI_CODE" = "400"
+
+          echo "All PostGIS & ST_AsMVT integration checks passed!"
+
+  docker-build:
+    name: Docker Image Build Verification
+    runs-on: ubuntu-latest
+    needs: ci-test-and-postgis-integration
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          tags: dide-app:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-to-render:
+    name: Continuous Deployment (Render HTTPS)
+    runs-on: ubuntu-latest
+    needs: [ci-test-and-postgis-integration, docker-build]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/2220674060-'))
+
+    steps:
+      - name: Trigger Render Deploy Hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "RENDER_DEPLOY_HOOK_URL secret is not configured; skipping live CD trigger."
+            exit 0
+          fi
+          curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Triggered Render deployment successfully."
+
+      - name: Verify Live HTTPS/SSL Deployment
+        env:
+          LIVE_APP_URL: ${{ secrets.LIVE_APP_URL }}
+        run: |
+          if [ -z "$LIVE_APP_URL" ]; then
+            echo "LIVE_APP_URL secret is not configured; skipping live HTTPS verification."
+            exit 0
+          fi
+          echo "Waiting for live HTTPS service at $LIVE_APP_URL/health ..."
+          for i in $(seq 1 30); do
+            if curl -fsS --proto '=https' --tlsv1.2 "${LIVE_APP_URL%/}/health" | grep -q "OK"; then
+              echo "HTTPS/TLS health check passed on attempt $i!"
+              curl -fsS --proto '=https' --tlsv1.2 "${LIVE_APP_URL%/}/api/tiles/layers" | grep -q '"id":"events"'
+              echo "Live HTTPS PostGIS MVT tile catalog verified!"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "ERROR: Live HTTPS health check timed out."
+          exit 1
