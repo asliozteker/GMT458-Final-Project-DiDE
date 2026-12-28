@@ -1446,6 +1446,62 @@ async function loadGeomLayersForMap(isPublic){
   const vmap = await getVtValueMap();
 
   for(const t of tables){
+    // Prefer PostGIS-native Mapbox Vector Tiles (ST_AsMVT) for line/polygon layers
+    // to avoid transferring monolithic multi-megabyte GeoJSON payloads.
+    if (window.L && L.vectorGrid && typeof L.vectorGrid.protobuf === 'function') {
+      const tileUrl = isPublic
+        ? `/api/public/tiles/${encodeURIComponent(t.table)}/{z}/{x}/{y}.mvt`
+        : `/api/tiles/${encodeURIComponent(t.table)}/{z}/{x}/{y}.mvt`;
+      const isLineLayer = t.geomType === 'line';
+      const baseStyle = {
+        weight: isLineLayer ? 2 : 3,
+        opacity: 0.85,
+        color: isLineLayer ? COLOR_GEOM_LINE : COLOR_GEOM_POLYGON,
+        fill: !isLineLayer,
+        fillColor: COLOR_GEOM_POLYGON,
+        fillOpacity: isLineLayer ? 0 : 0.2
+      };
+      const layerStyles = {};
+      layerStyles[t.table] = () => baseStyle;
+
+      const mvtLayer = L.vectorGrid.protobuf(tileUrl, {
+        interactive: true,
+        maxNativeZoom: 18,
+        maxZoom: 22,
+        vectorTileLayerStyles: layerStyles,
+        getFeatureId: (feat) => (feat && feat.properties && (feat.properties.ogc_fid ?? feat.properties.gid ?? feat.properties.fid ?? feat.properties.id))
+      });
+
+      mvtLayer.on('click', (e) => {
+        const props = (e && e.layer && e.layer.properties) ? e.layer.properties : {};
+        const val = _resolveGeomValue({ properties: props }, t.table, vmap);
+        const label = (typeof window.t === 'function' ? window.t('vtValue') : 'Value');
+        const valText = (val != null) ? escapeHtml(val) : '—';
+        const html =
+          '<div style="min-width:120px;">' +
+            '<div style="font-size:0.72rem;font-weight:600;letter-spacing:.02em;text-transform:uppercase;color:var(--muted,#6b7280);margin-bottom:2px;">' + escapeHtml(label) + '</div>' +
+            '<div style="font-size:1rem;font-weight:700;color:var(--text,#111827);">' + valText + '</div>' +
+          '</div>';
+        if (e && e.latlng) {
+          L.popup({ autoPan: true }).setLatLng(e.latlng).setContent(html).openOn(map);
+        }
+        if (e && e.originalEvent && window.L && L.DomEvent) {
+          try { L.DomEvent.stopPropagation(e); } catch {}
+        }
+      });
+
+      mvtLayer.addTo(map);
+      __geomLayers.push({
+        table: t.table,
+        geomType: t.geomType,
+        layer: mvtLayer,
+        visible: true,
+        z: 0
+      });
+      continue;
+    }
+
+    // Automatic fallback to GeoJSON if Leaflet.VectorGrid is unavailable
     const geoUrl = isPublic
       ? `/api/public/geo/${encodeURIComponent(t.table)}`
       : `/api/geo/${encodeURIComponent(t.table)}`;

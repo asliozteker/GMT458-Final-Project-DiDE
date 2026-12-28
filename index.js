@@ -17,13 +17,54 @@ const fs = require('fs');
 const multer = require('multer');
 const mimeTypes = require('mime-types');
 
+// Performance, PostGIS MVT vector tiling, and security hardening modules
+const { validateRuntimeConfig, createSecurityHeadersMiddleware, createAuthRateLimiter } = require('./src/security/hardening');
+const { acceptsGzip: _acceptsGzip, createAsyncGzipMiddleware } = require('./src/perf/asyncGzip');
+const { ResponseCache, parseBboxParam } = require('./src/perf/responseCache');
+const { ensurePerformanceIndexes } = require('./src/perf/spatialIndexes');
+const { TileCache } = require('./src/tiles/tileCache');
+const { createMvtRouter, activeNonExpiredPredicateSql } = require('./src/tiles/mvtService');
+
 
 const app = express();
 
 /* ===================== GENEL ===================== */
-const PORT = parseInt(process.env.PORT, 10);
-const JWT_SECRET = process.env.JWT_SECRET;
+const _runtimeCfg = validateRuntimeConfig(process.env);
+if (_runtimeCfg.errors.length > 0) {
+  for (const err of _runtimeCfg.errors) console.error(`[FATAL] ${err}`);
+  process.exit(1);
+}
+for (const warn of _runtimeCfg.warnings) console.warn(`[WARN] ${warn}`);
+
+const PORT = _runtimeCfg.port;
+const JWT_SECRET = _runtimeCfg.jwtSecret;
 const JWT_EXPIRES = '7d';                          // hardcoded
+
+const eventsResponseCache = new ResponseCache({
+  maxEntries: parseInt(process.env.EVENTS_CACHE_MAX_ENTRIES, 10) || 256,
+  ttlMs: parseInt(process.env.EVENTS_CACHE_TTL_MS, 10) || 30 * 1000
+});
+const mvtTileCache = new TileCache({
+  maxEntries: parseInt(process.env.TILE_CACHE_MAX_ENTRIES, 10) || 1500,
+  ttlMs: parseInt(process.env.TILE_CACHE_TTL_MS, 10) || 5 * 60 * 1000
+});
+let _mvtRouterRef = null;
+
+function invalidateSpatialCaches(layerName = null) {
+  eventsResponseCache.invalidateByPrefix('events:');
+  if (layerName) {
+    mvtTileCache.invalidateLayer(layerName);
+  } else {
+    mvtTileCache.invalidateLayer('events');
+  }
+}
+function invalidateAllSpatialCaches() {
+  eventsResponseCache.invalidateAll();
+  mvtTileCache.invalidateAll();
+  if (_mvtRouterRef && typeof _mvtRouterRef.invalidateCatalog === 'function') {
+    _mvtRouterRef.invalidateCatalog();
+  }
+}
 const ALLOWED_EMAIL_DOMAINS = (process.env.ALLOWED_EMAIL_DOMAIN || '')
   .split(';')
   .map(d => d.trim().toLowerCase())
@@ -584,7 +625,7 @@ let POLYGON_PKS = [];
 
 
 
-const FRONTEND_ORIGIN = process.env.CORS_ORIGIN;
+const FRONTEND_ORIGIN = _runtimeCfg.corsOrigins.join(',');
 const COOKIE_SAMESITE = 'lax';                     // hardcoded – removed from .env
 
 // COOKIE_SECURE: production + HTTPS varsa true, aksi halde false.
@@ -783,6 +824,12 @@ const MAIL_FROM = `"${process.env.SMTP_FROM_NAME}" <${process.env.SMTP_FROM_EMAI
 
 
 /* ===================== ORTA KATMANLAR ===================== */
+app.use(createSecurityHeadersMiddleware());
+const authRateLimiter = createAuthRateLimiter({
+  windowMs: parseInt(process.env.AUTH_RATE_LIMIT_WINDOW_MS, 10) || 60 * 1000,
+  maxRequests: process.env.AUTH_RATE_LIMIT_MAX != null ? parseInt(process.env.AUTH_RATE_LIMIT_MAX, 10) : 30
+});
+
 app.use(
   cors({
     origin: function (origin, cb) {
@@ -800,30 +847,10 @@ app.use(
 app.use(express.json({ limit: '30mb' }));
 app.use(cookieParser());
 
-/* ===================== HIZ: JSON yanıtlarını sıkıştır (gzip) =====================
-   Ek paket gerektirmez (Node'un zlib modülü). 2 KB'tan büyük TÜM res.json() yanıtları,
-   tarayıcı gzip destekliyorsa sıkıştırılarak gönderilir (grid / olay listeleri gibi
-   büyük JSON'lar 5–10 kat küçülür → mobil bağlantıda çok daha hızlı yüklenir). */
-function _acceptsGzip(req) {
-  return /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
-}
-app.use((req, res, next) => {
-  if (!_acceptsGzip(req)) return next();
-  const origJson = res.json.bind(res);
-  res.json = function (obj) {
-    let body;
-    try { body = JSON.stringify(obj); } catch { return origJson(obj); }
-    if (body === undefined || body.length < 2048 || res.headersSent) return origJson(obj);
-    let gz;
-    try { gz = zlib.gzipSync(body, { level: 6 }); } catch { return origJson(obj); }
-    if (!res.get('Content-Type')) res.set('Content-Type', 'application/json; charset=utf-8');
-    res.set('Content-Encoding', 'gzip');
-    res.append('Vary', 'Accept-Encoding');
-    res.set('Content-Length', String(gz.length));
-    return res.end(gz);
-  };
-  next();
-});
+/* ===================== HIZ: Asenkron JSON gzip sıkıştırma =====================
+   Replaces synchronous zlib.gzipSync() so large JSON responses never block the
+   Node.js event loop under concurrent Web-GIS traffic. */
+app.use(createAsyncGzipMiddleware({ threshold: 2048, level: 4 }));
 
 // Keep-alive: TCP baglanti tekrar kullanimi — ECONNREFUSED azaltir
 app.use((_req, res, next) => {
@@ -1293,6 +1320,7 @@ app.post('/api/veri-tipi/wizard/create', mustAuth, mustSupervisor, async (req,re
     }
 
     await client.query('COMMIT');
+    invalidateAllSpatialCaches();
     return res.json({ ok:true, created });
   }catch(e){
     try{ await client.query('ROLLBACK'); }catch{}
@@ -1316,6 +1344,7 @@ app.put('/api/veri-tipi/:event_type_id', mustAuth, mustSupervisor, async (req,re
     if(String(r.created_by_id) !== String(req.user.sub)) return res.status(403).json({ error:'sadece_kendi_kaydi' });
 
     await pool.query(`UPDATE public.event_type SET "public_"=$1 WHERE event_type_id=$2`, [isPublic, oId]);
+    invalidateAllSpatialCaches();
     return res.json({ ok:true });
   }catch(e){
     return res.status(500).json({ error:'sunucu_hatasi' });
@@ -1343,6 +1372,7 @@ app.delete('/api/veri-tipi/:event_type_id', mustAuth, mustSupervisor, async (req
 
     // Hard delete from event_type table
     await pool.query(`DELETE FROM public.event_type WHERE event_type_id=$1`, [oId]);
+    invalidateAllSpatialCaches();
 
     return res.json({ ok:true });
   }catch(e){
@@ -1357,6 +1387,16 @@ app.get('/api/geo/:table', mustAuth, async (req,res)=>{
     const geomTables = await listGeomTables();
     const hit = geomTables.find(x => x.table === table);
     const gc = hit ? assertSafeIdent(hit.geomColumn,'column') : 'geom';
+    const bbox = parseBboxParam(req.query.bbox);
+    if (bbox && bbox.error) return res.status(400).json({ error: 'invalid_bbox', message: bbox.error });
+
+    const params = [];
+    let bboxWhere = '';
+    if (bbox) {
+      params.push(bbox.minLng, bbox.minLat, bbox.maxLng, bbox.maxLat);
+      bboxWhere = `AND t.${gc} && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND ST_Intersects(t.${gc}, ST_MakeEnvelope($1, $2, $3, $4, 4326))`;
+    }
+
     const q = `
       SELECT jsonb_build_object(
         'type','FeatureCollection',
@@ -1368,9 +1408,10 @@ app.get('/api/geo/:table', mustAuth, async (req,res)=>{
       ) AS fc
       FROM public.${table} t
       WHERE t.${gc} IS NOT NULL
-        AND t.event_type IS NOT NULL;
+        AND t.event_type IS NOT NULL
+        ${bboxWhere};
     `;
-    const { rows } = await pool.query(q);
+    const { rows } = await pool.query(q, params);
     return res.json(rows[0].fc);
   }catch(e){
     return res.status(500).json({ error:'sunucu_hatasi' });
@@ -1385,6 +1426,15 @@ app.get('/api/public/geo/:table', async (req,res)=>{
     const hit = geomTables.find(x => x.table === table);
     const gc = hit ? assertSafeIdent(hit.geomColumn,'column') : 'geom';
     const whereGoodBad = publicGoodBadWhere();
+    const bbox = parseBboxParam(req.query.bbox);
+    if (bbox && bbox.error) return res.status(400).json({ error: 'invalid_bbox', message: bbox.error });
+
+    const params = [];
+    let bboxWhere = '';
+    if (bbox) {
+      params.push(bbox.minLng, bbox.minLat, bbox.maxLng, bbox.maxLat);
+      bboxWhere = `AND t.${gc} && ST_MakeEnvelope($1, $2, $3, $4, 4326) AND ST_Intersects(t.${gc}, ST_MakeEnvelope($1, $2, $3, $4, 4326))`;
+    }
 
     const q = `
       SELECT jsonb_build_object(
@@ -1400,9 +1450,10 @@ app.get('/api/public/geo/:table', async (req,res)=>{
       WHERE t.${gc} IS NOT NULL
         AND t.event_type IS NOT NULL
         AND o.active = TRUE
-        AND (${whereGoodBad});
+        AND (${whereGoodBad})
+        ${bboxWhere};
     `;
-    const { rows } = await pool.query(q);
+    const { rows } = await pool.query(q, params);
     return res.json(rows[0].fc);
   }catch(e){
     return res.status(500).json({ error:'sunucu_hatasi' });
@@ -1745,7 +1796,9 @@ async function ensureAggSpatialIndexes() {
       await pool.query(`ANALYZE public.${t}`);
     } catch (e) { console.warn('[GRID] aggregation layer index:', e.message); }
   }
-  try { await pool.query(`ANALYZE public.event`); } catch {}
+  try {
+    await ensurePerformanceIndexes(pool, { listGeomTables, assertSafeIdent });
+  } catch (e) { console.warn('[PERF-IDX] ensurePerformanceIndexes warning:', e.message); }
 }
 
 /* ===================== Polygon Layer Endpoints ===================== */
@@ -4239,7 +4292,7 @@ async function failIfAnyDuplicate(usernameRaw, emailRaw) {
   }
 }
 
-app.post('/api/auth/register', async (req, res) => {
+app.post('/api/auth/register', authRateLimiter, async (req, res) => {
   const username = norm(req.body?.username);
   const password = req.body?.password;
   // İsim isteğe bağlıdır (boş bırakılabilir); soyisim artık alınmıyor.
@@ -4403,7 +4456,7 @@ app.get('/api/auth/verify', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimiter, async (req, res) => {
   const { usernameOrEmail, password, totp } = req.body || {};
   if (!usernameOrEmail || !password)
     return res.status(400).json({ error: 'eksik_bilgi', message: getErrorMessage(req, 'eksik_bilgi') });
@@ -4522,7 +4575,7 @@ function generateResetCode() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
 
-app.post('/api/auth/forgot/start', async (req, res) => {
+app.post('/api/auth/forgot/start', authRateLimiter, async (req, res) => {
   const email = norm(req.body?.email);
   if (!email) return res.status(400).json({ error: 'eksik_bilgi', message: getErrorMessage(req, 'eksik_bilgi') });
 
@@ -4736,26 +4789,116 @@ app.get('/api/event_types', requireAuth, async (req, res) => {
 });
 
 app.get('/api/events_all', tryAuth, async (req, res) => {
+  const started = process.hrtime.bigint();
   const isAnon = !req.user;
 
   if (isAnon) {
     const showGood = SHOW_GOOD_EVENTS_ON_LOGIN;
     const showBad = SHOW_BAD_EVENTS_ON_LOGIN;
-    
-    
     if (!showGood && !showBad) {
       return res.status(401).json({ error: 'unauthenticated', message: getErrorMessage(req, 'unauthenticated') });
     }
   }
 
   try {
-    // Deactivate any time-dependent events whose lifetime has elapsed so they
-    // dynamically disappear from the map and the query below (active=true only).
-    await deactivateExpiredEvents();
+    // Optional viewport / attribute / pagination filters (100% backward-compatible)
+    const bbox = parseBboxParam(req.query.bbox);
+    if (bbox && bbox.error) {
+      return res.status(400).json({ error: 'invalid_bbox', message: bbox.error });
+    }
 
-    const myId = req.user?.id || 0;
-    const myUser = req.user?.username || '';
-    
+    let eventTypeFilter = null;
+    if (req.query.event_type != null && String(req.query.event_type).trim() !== '') {
+      const parsedType = parseInt(String(req.query.event_type), 10);
+      if (!Number.isInteger(parsedType)) {
+        return res.status(400).json({ error: 'invalid_event_type', message: 'event_type must be an integer.' });
+      }
+      eventTypeFilter = parsedType;
+    }
+
+    let limitVal = null;
+    if (req.query.limit != null && String(req.query.limit).trim() !== '') {
+      const parsedLim = parseInt(String(req.query.limit), 10);
+      if (!Number.isInteger(parsedLim) || parsedLim < 1 || parsedLim > 50000) {
+        return res.status(400).json({ error: 'invalid_limit', message: 'limit must be between 1 and 50000.' });
+      }
+      limitVal = parsedLim;
+    }
+
+    let offsetVal = 0;
+    if (req.query.offset != null && String(req.query.offset).trim() !== '') {
+      const parsedOff = parseInt(String(req.query.offset), 10);
+      if (!Number.isInteger(parsedOff) || parsedOff < 0) {
+        return res.status(400).json({ error: 'invalid_offset', message: 'offset must be a non-negative integer.' });
+      }
+      offsetVal = parsedOff;
+    }
+
+    const nocache = String(req.query.nocache || '') === '1' || String(req.query.nocache || '').toLowerCase() === 'true';
+
+    // Serve anonymous/public reads from pre-gzipped ETag response cache
+    const cacheKey = isAnon
+      ? `events:pub:bbox=${bbox ? `${bbox.minLng},${bbox.minLat},${bbox.maxLng},${bbox.maxLat}` : 'all'}:type=${eventTypeFilter ?? 'all'}:lim=${limitVal ?? 'all'}:off=${offsetVal}`
+      : null;
+
+    if (cacheKey && !nocache) {
+      const cached = eventsResponseCache.get(cacheKey);
+      if (cached) {
+        eventsResponseCache.recordHit();
+        const ms = Number(process.hrtime.bigint() - started) / 1e6;
+        return eventsResponseCache.sendCachedEntry(req, res, cached, 'HIT', ms);
+      }
+    }
+
+    // Read-only SQL pushdown:
+    //  - Enforces time-dependent expiry without running an UPDATE lock on every GET
+    //  - Filters public visibility in SQL for anonymous visitors (avoids fetching private rows)
+    //  - Skips the per-row EXISTS(agrees) correlated subquery for anonymous visitors
+    const params = [];
+    const whereClauses = [activeNonExpiredPredicateSql('o', 'l')];
+
+    let iAgreedExpr = 'false AS i_agreed';
+    let isMineExpr = 'false AS is_mine';
+    if (!isAnon) {
+      const myId = req.user?.id || 0;
+      const myUser = req.user?.username || '';
+      params.push(myId, myUser);
+      const idIdx = params.length - 1;
+      const userIdx = params.length;
+      iAgreedExpr = `EXISTS (SELECT 1 FROM public.agrees a
+                 WHERE a.event_id = o.event_id
+                   AND a.agreed_user_id = $${idIdx}::int
+                   AND a.agree_removed_date IS NULL) AS i_agreed`;
+      isMineExpr = `((o.created_by_id = $${idIdx}) OR (o.created_by_name = $${userIdx})) AS is_mine`;
+    } else {
+      const pubWhere = publicGoodBadWhere().replace(/\bo\./g, 'l.');
+      whereClauses.push(`(${pubWhere})`);
+    }
+
+    if (bbox) {
+      params.push(bbox.minLng, bbox.minLat, bbox.maxLng, bbox.maxLat);
+      const b1 = params.length - 3;
+      const b2 = params.length - 2;
+      const b3 = params.length - 1;
+      const b4 = params.length;
+      whereClauses.push(`o.geom IS NOT NULL AND o.geom && ST_MakeEnvelope($${b1}, $${b2}, $${b3}, $${b4}, 4326) AND ST_Intersects(o.geom, ST_MakeEnvelope($${b1}, $${b2}, $${b3}, $${b4}, 4326))`);
+    }
+
+    if (eventTypeFilter != null) {
+      params.push(eventTypeFilter);
+      whereClauses.push(`o.event_type = $${params.length}`);
+    }
+
+    let limitSql = '';
+    if (limitVal != null) {
+      params.push(limitVal);
+      limitSql += ` LIMIT $${params.length}`;
+      if (offsetVal > 0) {
+        params.push(offsetVal);
+        limitSql += ` OFFSET $${params.length}`;
+      }
+    }
+
     const r = await pool.query(
       `
       SELECT
@@ -4770,66 +4913,51 @@ app.get('/api/events_all', tryAuth, async (req, res) => {
         l.valid_time          AS event_type_valid_time,
         o.description,
         o.direction,
-        o.created_by_id              AS created_by_id,
-        o.created_by_name            AS created_by_username,
+        ${isAnon ? 'NULL::int AS created_by_id, NULL::text AS created_by_username,' : 'o.created_by_id AS created_by_id, o.created_by_name AS created_by_username,'}
         o.created_by_role_name       AS created_by_role_name,
         o.created_at,
-        o.updated_by_name,
-        o.updated_by_role_name,
+        ${isAnon ? 'NULL::text AS updated_by_name, NULL::text AS updated_by_role_name,' : 'o.updated_by_name, o.updated_by_role_name,'}
         o.photo_urls,
         o.video_urls,
         COALESCE(o.num_agrees, 0) AS num_agrees,
-        EXISTS (SELECT 1 FROM public.agrees a
-                 WHERE a.event_id = o.event_id
-                   AND a.agreed_user_id = $3::int
-                   AND a.agree_removed_date IS NULL) AS i_agreed,
+        ${iAgreedExpr},
         ${POLYGON_PKS.map(p => `o."${p.safeName}"`).join(',\n        ')}${POLYGON_PKS.length > 0 ? ',' : ''}
-        ((o.created_by_id = $1) OR (o.created_by_name = $2)) AS is_mine
+        ${isMineExpr}
       FROM event o
       LEFT JOIN event_type l ON l.event_type_id = o.event_type
-      WHERE COALESCE(o.active, true) = true
-      ORDER BY o.event_id DESC
+      WHERE ${whereClauses.join('\n        AND ')}
+      ORDER BY o.event_id DESC${limitSql}
       `,
-      [myId, myUser, myId]
+      params
     );
 
-    let rows = r.rows.map((row) => {
+    const rows = r.rows.map((row) => {
       const mapped = {
         ...row,
         photo_urls: parseJsonText(row.photo_urls),
         video_urls: parseJsonText(row.video_urls),
       };
-      // Add dynamic PK values
       for (const p of POLYGON_PKS) {
         mapped[p.name] = row[p.safeName] ?? null;
       }
       return mapped;
     });
 
-    if (isAnon) {
-      const showGood = SHOW_GOOD_EVENTS_ON_LOGIN;
-      const showBad = SHOW_BAD_EVENTS_ON_LOGIN;
-      
-      rows = rows.filter(row => {
-        const isGood = row.event_type_public === true || row.event_type_public === 'true' || row.event_type_public === 1;
-        
-        if (showGood && showBad) return true; 
-        if (showGood && isGood) return true;  
-        if (showBad && !isGood) return true;  
-        return false;
-      });
-      
-      rows = rows.map((row) => ({
-        ...row,
-        created_by_id: null,
-        created_by_username: null,
-        updated_by_name: null,
-        updated_by_role_name: null,
-        is_mine: false,
-      }));
-      
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+
+    if (cacheKey && !nocache) {
+      eventsResponseCache.recordMiss();
+      const entry = await eventsResponseCache.setJson(cacheKey, rows);
+      return eventsResponseCache.sendCachedEntry(req, res, entry, 'MISS', ms);
     }
 
+    if (cacheKey && nocache) {
+      eventsResponseCache.recordBypass();
+      res.setHeader('X-DiDe-Cache', 'BYPASS');
+    } else {
+      res.setHeader('X-DiDe-Cache', 'PRIVATE');
+    }
+    res.setHeader('X-Query-Time-Ms', ms.toFixed(2));
     res.json(rows);
   } catch (e) {
     console.error('GET /api/events_all error:', e);
@@ -5022,6 +5150,7 @@ app.post('/api/event/:id/agree', requireAuth, async (req, res) => {
     const AGREE_GIVER_POINTS = 1;
     const pointsDelta = (uid !== cur.rows[0].created_by_id) ? (agreed ? AGREE_GIVER_POINTS : -AGREE_GIVER_POINTS) : 0;
 
+    invalidateSpatialCaches('events');
     res.json({
       ok: true, event_id: id, num_agrees: newCount, agreed,
       // Bir sonraki yeni katılım için beklenecek süre (saniye); 0 => bekleme yok
@@ -6258,6 +6387,7 @@ app.post('/api/submit_olay', requireAuth, async (req, res) => {
 
     // Yeni olay eklendi → ekleyen kullanıcının istatistiklerini güncelle
     try { await recomputeUserStats(req.user.id); } catch {}
+    invalidateSpatialCaches('events');
 
     res.json({ success: true, event_id, photo_urls: photoUrls, video_urls: videoUrls, direction });
   } catch (e) {
@@ -6395,6 +6525,7 @@ app.patch('/api/event/:id', requireAuth, async (req, res) => {
     const q = `UPDATE event SET ${fields.join(', ')} WHERE ${where} RETURNING event_id, photo_urls, video_urls`;
     const r = await pool.query(q, vals);
     if (!r.rowCount) return res.status(404).json({ error: 'bulunamadi', message: getErrorMessage(req, 'bulunamadi') });
+    invalidateSpatialCaches('events');
 
 
     res.json({
@@ -6466,6 +6597,7 @@ app.delete('/api/event/:id', requireAuth, async (req, res) => {
     // Gönderi sahibinin puanını tazele: kullanıcı KENDİ gönderisini sildiyse ya da
     // silen supervisor ise gönderi puanı (+1) VE o gönderinin katılım puanları geri alınır.
     try { await recomputeUserStats(r.rows[0].created_by_id); } catch {}
+    invalidateSpatialCaches('events');
 
     res.set('X-UI-Remove', '1');
     res.json({ ok: true, event_id: r.rows[0].event_id, ui_remove: true });
@@ -6583,6 +6715,7 @@ app.post('/api/admin/event_types', adminOnly, async (req, res) => {
        RETURNING event_type_id, event_type_name, event_type_name_translations, "public_" AS "public", created_by_name, created_by_id, created_at, time_dependent, valid_time`,
       [event_type_name, isPublic, req.user.username, req.user.role, req.user.id, timeDependent, validTime, translation]
     );
+    invalidateAllSpatialCaches();
     res.json({ ok: true, created: r.rows[0] });
   } catch (e) {
     console.error('admin add event_type error:', e);
@@ -6660,6 +6793,7 @@ app.patch('/api/admin/event_type/:id', adminOnly, async (req, res) => {
     
     const sql = `UPDATE event_type SET ${updates.join(', ')} WHERE event_type_id = $${paramIndex} RETURNING event_type_id, event_type_name, event_type_name_translations, "public_" AS "public", created_at`;
     const r = await pool.query(sql, values);
+    invalidateAllSpatialCaches();
     
     res.json({ ok: true, message: 'Olay türü güncellendi', updated: r.rows[0] });
   } catch (e) {
@@ -6721,6 +6855,7 @@ app.delete('/api/admin/event_type/:id', adminOnly, async (req, res) => {
       );
 
       await client.query('COMMIT');
+      invalidateAllSpatialCaches();
       res.json({ ok: true, cascaded: true, deactivatedTypeId: id, deactivatedOlayCount: rOlay.rowCount });
     } catch (e) {
       try { await client.query('ROLLBACK'); } catch {}
@@ -6766,6 +6901,7 @@ app.delete('/api/admin/event/:id', adminOnly, async (req, res) => {
       // Supervisor bir gönderiyi sildiğinde gönderi sahibinin (opener) puanı tazelenir:
       // gönderi puanı (-1) VE o gönderiye gelen katılım puanları geri alınır.
       try { if (r.rows[0].created_by_id != null) await recomputeUserStats(r.rows[0].created_by_id); } catch {}
+      invalidateSpatialCaches('events');
 
       res.set('X-UI-Remove', '1');
       res.json({ ok: true, deletedId: id, ui_remove: true });
@@ -7527,6 +7663,7 @@ app.post('/api/import/geojson', adminOnly, express.json({ limit: '50mb' }), asyn
       }
     }
 
+    if (inserted > 0) invalidateSpatialCaches('events');
     res.json({ ok: true, inserted, skipped, total: features.length });
   } catch (e) {
     console.error('GeoJSON import error:', e);
@@ -8631,6 +8768,33 @@ app.post('/api/upload/video', requireAuth, upload.array('files', 10), (req, res)
 });
 
 
+/* ===================== PostGIS Native Mapbox Vector Tiles (ST_AsMVT) ===================== */
+_mvtRouterRef = createMvtRouter({
+  pool,
+  assertSafeIdent,
+  publicGoodBadWhere,
+  requireAuth,
+  tileCache: mvtTileCache,
+  polygonTable: POLYGON_TABLE
+});
+app.use(_mvtRouterRef);
+
+app.get('/api/health/metrics', async (_req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({
+      ok: true,
+      uptime_seconds: Math.round(process.uptime()),
+      caches: {
+        events: eventsResponseCache.stats(),
+        tiles: mvtTileCache.stats()
+      }
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: 'db_unavailable' });
+  }
+});
+
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('select 1');
@@ -8700,9 +8864,11 @@ ensureOlaylarSchema().then(() => {
 
   // Time-dependent expiry: run once at startup and then periodically so events
   // are deactivated (active=false, deactivated_at set) promptly even when no one
-  // is refreshing the map. The reads (/api/events_all) also sweep on demand.
-  deactivateExpiredEvents().catch(() => {});
-  setInterval(() => { deactivateExpiredEvents().catch(() => {}); }, 60 * 1000);
+  // is refreshing the map. Reads enforce expiry in SQL without blocking writes.
+  deactivateExpiredEvents().then((n) => { if (n > 0) invalidateSpatialCaches('events'); }).catch(() => {});
+  setInterval(() => {
+    deactivateExpiredEvents().then((n) => { if (n > 0) invalidateSpatialCaches('events'); }).catch(() => {});
+  }, 60 * 1000);
 
   // Bülten: bitiş tarihi geçen etkinlikler her dakika pasif yapılır
   setInterval(() => { deactivateExpiredNewsletters().catch(() => {}); }, 60 * 1000);

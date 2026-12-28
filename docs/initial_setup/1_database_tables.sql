@@ -117,6 +117,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS agrees_event_user_active_uniq
   ON public.agrees (event_id, agreed_user_id) WHERE agree_removed_date IS NULL;
 CREATE INDEX IF NOT EXISTS agrees_user_idx  ON public.agrees (agreed_user_id) WHERE agree_removed_date IS NULL;
 CREATE INDEX IF NOT EXISTS agrees_event_idx ON public.agrees (event_id);
+-- Spatial and composite indexes for high-concurrency Web-GIS queries and MVT tiling
+CREATE INDEX IF NOT EXISTS event_geom_gix ON public.event USING GIST (geom);
+CREATE INDEX IF NOT EXISTS event_geom_geog_gix ON public.event USING GIST ((geom::geography)) WHERE geom IS NOT NULL;
+CREATE INDEX IF NOT EXISTS event_active_type_id_idx ON public.event (event_type, event_id DESC) WHERE COALESCE(active, true) = true;
+CREATE INDEX IF NOT EXISTS event_created_by_created_at_idx ON public.event (created_by_id, created_at DESC, event_id DESC);
+CREATE INDEX IF NOT EXISTS event_type_active_public_idx ON public.event_type (event_type_id) WHERE COALESCE(active, true) = true;
 
 -- 3) Column defaults / type fixes (idempotent)
 ALTER TABLE public.event  ALTER COLUMN photo_urls SET DEFAULT '[]';
