@@ -1,0 +1,8 @@
+id,scenario,samples,errors,errorPct,meanMs,medianMs,p95Ms,p99Ms,minMs,maxMs,throughputReqSec,receivedKBPerSec,avgPayloadKB
+"01_events_cold_50vu","Events API - Cold (?nocache=1, 50 VU)",515,0,0,1758.92,1710,2443.4,5481.64,204,9355,26.98,1000.38,37.08
+"02_events_warm_50vu","Events API - Warm Cache (ETag+Gzip, 50 VU)",13725,0,0,63.52,58,100,146.74,22,474,739.65,27476.23,37.15
+"03_events_bbox_50vu","Events API - Cold BBOX Viewport (GiST, 50 VU)",5960,0,0,148.96,136,246,302,54,791,317.26,1060.89,3.34
+"04_legacy_geojson_10vu","Legacy Monolithic GeoJSON (buildings, 10 VU)",10,0,0,41064.7,41073,42723,42723,39199,42723,0.23,796.52,3416.67
+"05_mvt_tiles_cold_50vu","PostGIS ST_AsMVT Tiles - Cold (?nocache=1, 50 VU)",1463,0,0,671.04,170,3265.4,8806.72,5,17309,62.8,4510.73,71.83
+"06_mvt_tiles_warm_50vu","PostGIS ST_AsMVT Tiles - Cache Warmup (50 VU)",5452,0,0,169.71,65,267,2919.27,4,17039,234.86,7294.67,31.06
+"07_mvt_tiles_steady_warm_50vu","PostGIS ST_AsMVT Tiles - Steady Warm Cache (50 VU)",20859,0,0,42.26,38,62,97,10,652,1125.81,35060.05,31.14

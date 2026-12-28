@@ -1,0 +1,86 @@
+﻿ tablename  |            indexname            |                                                              indexdef                                                               
+------------+---------------------------------+-------------------------------------------------------------------------------------------------------------------------------------
+ buildings  | buildings_event_type_idx        | CREATE INDEX buildings_event_type_idx ON public.buildings USING btree (event_type)
+ buildings  | buildings_geom_geom_idx         | CREATE INDEX buildings_geom_geom_idx ON public.buildings USING gist (geom)
+ buildings  | buildings_pk                    | CREATE UNIQUE INDEX buildings_pk ON public.buildings USING btree (ogc_fid)
+ event      | event_active_type_id_idx        | CREATE INDEX event_active_type_id_idx ON public.event USING btree (event_type, event_id DESC) WHERE (COALESCE(active, true) = true)
+ event      | event_created_by_created_at_idx | CREATE INDEX event_created_by_created_at_idx ON public.event USING btree (created_by_id, created_at DESC, event_id DESC)
+ event      | event_geom_geog_gix             | CREATE INDEX event_geom_geog_gix ON public.event USING gist (((geom)::geography)) WHERE (geom IS NOT NULL)
+ event      | event_geom_gix                  | CREATE INDEX event_geom_gix ON public.event USING gist (geom)
+ event      | event_pkey                      | CREATE UNIQUE INDEX event_pkey ON public.event USING btree (event_id)
+ event_type | event_type_active_public_idx    | CREATE INDEX event_type_active_public_idx ON public.event_type USING btree (event_type_id) WHERE (COALESCE(active, true) = true)
+ event_type | event_type_name_key             | CREATE UNIQUE INDEX event_type_name_key ON public.event_type USING btree (event_type_name)
+ event_type | event_type_pkey                 | CREATE UNIQUE INDEX event_type_pkey ON public.event_type USING btree (event_type_id)
+ roads      | roads_event_type_idx            | CREATE INDEX roads_event_type_idx ON public.roads USING btree (event_type)
+ roads      | roads_geom_geom_idx             | CREATE INDEX roads_geom_geom_idx ON public.roads USING gist (geom)
+ roads      | roads_pk                        | CREATE UNIQUE INDEX roads_pk ON public.roads USING btree (ogc_fid)
+(14 rows)
+
+                                                                                       QUERY PLAN                                                                                       
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit  (cost=20.80..33.32 rows=1 width=44) (actual time=10.417..10.435 rows=8 loops=1)
+   Buffers: shared hit=111
+   ->  Result  (cost=20.80..33.32 rows=1 width=44) (actual time=10.415..10.433 rows=8 loops=1)
+         Buffers: shared hit=111
+         ->  Sort  (cost=20.80..20.80 rows=1 width=44) (actual time=10.373..10.375 rows=8 loops=1)
+               Sort Key: created_at DESC
+               Sort Method: quicksort  Memory: 25kB
+               Buffers: shared hit=111
+               ->  Index Scan using event_geom_geog_gix on event o  (cost=0.27..20.79 rows=1 width=44) (actual time=10.116..10.329 rows=8 loops=1)
+                     Index Cond: ((geom)::geography && _st_expand('0101000020E6100000E17A14AE47612240CF66D5E76ABB4640'::geography, '250'::double precision))
+                     Filter: (COALESCE(active, true) AND st_dwithin((geom)::geography, '0101000020E6100000E17A14AE47612240CF66D5E76ABB4640'::geography, '250'::double precision, true))
+                     Rows Removed by Filter: 1
+                     Buffers: shared hit=108
+ Planning:
+   Buffers: shared hit=196
+ Planning Time: 8.057 ms
+ Execution Time: 10.499 ms
+(17 rows)
+
+                                                                                                                                                                                                                                                     QUERY PLAN                                                                                                                                                                                                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Aggregate  (cost=6907.63..6907.64 rows=1 width=32) (actual time=82.115..82.118 rows=1 loops=1)
+   Buffers: shared hit=337
+   ->  Nested Loop  (cost=9.58..4255.75 rows=101 width=218) (actual time=1.523..47.120 rows=2239 loops=1)
+         Join Filter: (t.event_type = o.event_type_id)
+         Rows Removed by Join Filter: 4478
+         Buffers: shared hit=337
+         ->  Bitmap Heap Scan on buildings t  (cost=9.58..4249.54 rows=101 width=218) (actual time=1.509..45.775 rows=2239 loops=1)
+               Recheck Cond: ((geom IS NOT NULL) AND (geom && '0103000020E6100000010000000500000009000000805E22403D32ED80DEBC464009000000805E224024F9F64ED7BE464000000000C069224024F9F64ED7BE464000000000C06922403D32ED80DEBC464009000000805E22403D32ED80DEBC4640'::geometry))
+               Filter: ((event_type IS NOT NULL) AND st_intersects(geom, '0103000020E6100000010000000500000009000000805E22403D32ED80DEBC464009000000805E224024F9F64ED7BE464000000000C069224024F9F64ED7BE464000000000C06922403D32ED80DEBC464009000000805E22403D32ED80DEBC4640'::geometry) AND (st_asmvtgeom(st_transform(st_simplifypreservetopology(geom, '4e-05'::double precision), 3857), 'BOX(1022421.6903425194 5696698.844037617,1024867.6752476431 5699144.828942742)'::box2d, 4096, 64, true) IS NOT NULL))
+               Rows Removed by Filter: 1
+               Heap Blocks: exact=294
+               Buffers: shared hit=336
+               ->  Bitmap Index Scan on buildings_geom_geom_idx  (cost=0.00..9.55 rows=102 width=0) (actual time=0.880..0.880 rows=2240 loops=1)
+                     Index Cond: ((geom IS NOT NULL) AND (geom && '0103000020E6100000010000000500000009000000805E22403D32ED80DEBC464009000000805E224024F9F64ED7BE464000000000C069224024F9F64ED7BE464000000000C06922403D32ED80DEBC464009000000805E22403D32ED80DEBC4640'::geometry) AND (geom && '0103000020E6100000010000000500000009000000805E22403D32ED80DEBC464009000000805E224024F9F64ED7BE464000000000C069224024F9F64ED7BE464000000000C06922403D32ED80DEBC464009000000805E22403D32ED80DEBC4640'::geometry))
+                     Buffers: shared hit=36
+         ->  Materialize  (cost=0.00..1.06 rows=4 width=4) (actual time=0.000..0.000 rows=3 loops=2239)
+               Buffers: shared hit=1
+               ->  Seq Scan on event_type o  (cost=0.00..1.04 rows=4 width=4) (actual time=0.008..0.008 rows=3 loops=1)
+                     Filter: (active AND public_)
+                     Buffers: shared hit=1
+ Planning:
+   Buffers: shared hit=208
+ Planning Time: 1.971 ms
+ Execution Time: 82.291 ms
+(24 rows)
+
+ calls  | mean_ms  |  max_ms  | total_ms |  rows   |                                                 query_snippet                                                  
+--------+----------+----------+----------+---------+----------------------------------------------------------------------------------------------------------------
+    246 |  2943.85 | 16726.36 | 724188.0 |     246 | WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_TileEnvelope($1, $2, $3), $6
+    232 |  1812.95 | 11272.53 | 420603.9 |     232 | WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_TileEnvelope($1, $2, $3), $6
+     10 | 30630.90 | 38176.23 | 306309.0 |      10 | SELECT jsonb_build_object( $1,$2, $3, COALESCE(jsonb_agg(jsonb_build_object( $4,$5, $6, ST_AsGeoJSON(t.geom)::
+    440 |   273.05 |  1018.29 | 120143.5 |     440 | WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_TileEnvelope($1, $2, $3), $5
+    440 |   167.06 |   859.96 |  73504.6 |     440 | WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_TileEnvelope($1, $2, $3), $5
+    521 |    14.63 |    94.99 |   7623.2 | 1042000 | SELECT o.event_id, o.latitude, o.longitude, o.event_type AS event_type_id, l.event_type_name AS event_type_nam
+ 459470 |     0.02 |    39.02 |   7617.5 |  459470 | SELECT auth_name||$1||auth_srid FROM public.spatial_ref_sys WHERE srid=$2
+   5960 |     1.01 |     9.96 |   6042.6 |  759198 | SELECT o.event_id, o.latitude, o.longitude, o.event_type AS event_type_id, l.event_type_name AS event_type_nam
+    123 |    37.54 |   212.99 |   4617.8 |     369 | SELECT f_table_name AS table_name, f_geometry_column AS geom_column, type, COALESCE(NULLIF(srid, $1), $2) AS s
+    781 |     3.35 |   120.86 |   2614.2 |     781 | WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_TileEnvelope($1, $2, $3), $4
+    246 |     3.29 |    82.45 |    810.3 |    2583 | SELECT column_name FROM information_schema.columns WHERE table_schema = $3 AND table_name = $1 AND column_name
+      1 |    84.60 |    84.60 |     84.6 |       0 | EXPLAIN (ANALYZE, BUFFERS) WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_T
+      1 |    82.12 |    82.12 |     82.1 |       1 | EXPLAIN (ANALYZE, BUFFERS) WITH bounds AS ( SELECT ST_TileEnvelope($1, $2, $3) AS geom_3857, ST_Transform(ST_T
+     10 |     7.44 |    17.36 |     74.4 |      30 | SELECT f_table_name AS table_name, type, f_geometry_column AS geom_column FROM public.geometry_columns WHERE f
+      1 |    19.94 |    19.94 |     19.9 |       0 | EXPLAIN (ANALYZE, BUFFERS) SELECT o.event_id, ROUND(ST_Distance(o.geom::geography, ST_SetSRID(ST_MakePoint($1,
+(15 rows)
+
